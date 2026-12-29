@@ -9,10 +9,10 @@ from app.parsers.amount_parser import parse_amount_to_kobo
 from app.parsers.language import detect_language
 from app.providers.base import BaseLLMProvider, sanitize_tool_name
 from app.templates.speech import (
+  build_action_confirmation_prompt,
   build_balance_prompt,
   build_clarification_prompt,
   build_transactions_prompt,
-  build_transfer_confirmation_prompt,
 )
 
 RE_10_PLUS_DIGITS = re.compile(r"\d{10,}")
@@ -131,68 +131,83 @@ def _sanitize_dialog_state(dialog_state: Any) -> dict[str, Any] | list[Any] | No
   return None
 
 
-def _extract_manifest_param_meta(
-  action_match: dict[str, Any],
-) -> tuple[dict[str, dict[str, Any]], list[str], list[str], str | None]:
-  """Extracts declared, required, amount, and recipient param metadata from a manifest action."""
-  manifest_params = action_match.get("params")
-  if not manifest_params and isinstance(action_match.get("parameters"), dict):
-    props = action_match["parameters"].get("properties", {})
-    req_set = set(action_match["parameters"].get("required") or [])
-    manifest_params = [
-      {"name": k, "type": v.get("type", "string"), "required": k in req_set}
-      for k, v in props.items()
+# Names used before manifests carried an explicit `amount_minor` type
+LEGACY_AMOUNT_NAMES = ("amount_raw", "amount_numeric_estimate", "kobo", "sum")
+RECIPIENT_NAMES = ("recipient", "beneficiary")
+
+
+class ParamRoles:
+  """Which declared manifest params hold the amount and the recipient for an action."""
+
+  def __init__(self, action: dict[str, Any]):
+    manifest_params = action.get("params")
+    if not manifest_params and isinstance(action.get("parameters"), dict):
+      props = action["parameters"].get("properties", {})
+      req_set = set(action["parameters"].get("required") or [])
+      manifest_params = [
+        {"name": k, "type": v.get("type", "string"), "required": k in req_set}
+        for k, v in props.items()
+      ]
+
+    self.declared: dict[str, dict[str, Any]] = {}
+    self.required: list[str] = []
+    if isinstance(manifest_params, list):
+      for p in manifest_params:
+        if isinstance(p, dict) and p.get("name"):
+          self.declared[p["name"]] = p
+          if p.get("required"):
+            self.required.append(p["name"])
+
+    # The manifest type is authoritative; fall back to name matching only for
+    # legacy manifests that declare no `amount_minor` param.
+    typed = [
+      n
+      for n, p in self.declared.items()
+      if str(p.get("type", "")).lower() == "amount_minor"
+    ]
+    self.amount: list[str] = typed or [
+      n
+      for n in self.declared
+      if "amount" in n.lower() or n.lower() in LEGACY_AMOUNT_NAMES
     ]
 
-  declared_params: dict[str, dict[str, Any]] = {}
-  required_param_names: list[str] = []
-  amount_param_names: list[str] = []
-  recipient_param_name: str | None = None
+    # Prefer an exact `recipient`/`beneficiary` name over a substring match like
+    # `recipient_bank`; the first match wins.
+    exact = [n for n in self.declared if n.lower() in RECIPIENT_NAMES]
+    partial = [
+      n
+      for n in self.declared
+      if n not in self.amount and any(r in n.lower() for r in RECIPIENT_NAMES)
+    ]
+    self.recipient: str | None = (exact or partial or [None])[0]
 
-  if isinstance(manifest_params, list):
-    for p in manifest_params:
-      if not isinstance(p, dict):
-        continue
-      p_name = p.get("name")
-      if not p_name:
-        continue
-      declared_params[p_name] = p
-      if p.get("required"):
-        required_param_names.append(p_name)
+  def is_money_or_recipient(self, name: str) -> bool:
+    p_lower = name.lower()
+    return (
+      name in self.amount
+      or name == self.recipient
+      or "amount" in p_lower
+      or p_lower in LEGACY_AMOUNT_NAMES
+      or any(r in p_lower for r in RECIPIENT_NAMES)
+    )
 
-      p_type = str(p.get("type", "")).lower()
-      p_lower = p_name.lower()
-      if p_type == "amount_minor" or "amount" in p_lower or p_lower in ("kobo", "sum"):
-        amount_param_names.append(p_name)
-      elif "recipient" in p_lower or "beneficiary" in p_lower:
-        recipient_param_name = p_name
-
-  return declared_params, required_param_names, amount_param_names, recipient_param_name
-
-
-def _populate_amount_params(
-  params_out: dict[str, Any],
-  amount_kobo: int,
-  amount_param_names: list[str],
-  declared_params: dict[str, dict[str, Any]],
-  raw_model_val: Any = None,
-  utterance: str = "",
-) -> None:
-  """Writes grounded amount into declared manifest amount fields only."""
-  raw_matches_utterance = bool(
-    raw_model_val and str(raw_model_val).lower() in utterance.lower()
-  )
-  for p_name in amount_param_names:
-    p_def = declared_params.get(p_name, {})
-    p_type = str(p_def.get("type", "")).lower()
-    if p_name == "amount_raw" or p_type == "string":
-      params_out[p_name] = (
-        str(raw_model_val) if raw_matches_utterance else f"{int(amount_kobo / 100)}"
-      )
-    elif p_name == "amount_numeric_estimate" or p_type in ("number", "float"):
-      params_out[p_name] = float(amount_kobo / 100)
-    else:
-      params_out[p_name] = amount_kobo
+  def amount_values(
+    self, amount_kobo: int, raw_model_val: Any = None, utterance: str = ""
+  ) -> dict[str, Any]:
+    """Grounded amount written into each declared amount param, in its declared type."""
+    raw_grounded = bool(
+      raw_model_val and str(raw_model_val).lower() in utterance.lower()
+    )
+    out: dict[str, Any] = {}
+    for p_name in self.amount:
+      p_type = str(self.declared[p_name].get("type", "")).lower()
+      if p_name == "amount_raw" or p_type == "string":
+        out[p_name] = str(raw_model_val) if raw_grounded else f"{amount_kobo // 100}"
+      elif p_name == "amount_numeric_estimate" or p_type in ("number", "float"):
+        out[p_name] = float(amount_kobo / 100)
+      else:
+        out[p_name] = amount_kobo
+    return out
 
 
 class InterpreterService:
@@ -252,69 +267,46 @@ class InterpreterService:
 
   def _build_action_outcome(
     self,
-    canonical_action_id: str,
-    verified_params: dict[str, Any],
-    required_param_names: list[str],
-    amount_param_names: list[str],
-    recipient_param_name: str | None,
+    action_id: str,
+    roles: ParamRoles,
+    params: dict[str, Any],
+    amount_kobo: int | None,
     confidence: float,
     lang: str,
-    declared_params: dict[str, dict[str, Any]] | None = None,
   ) -> InterpretResponse:
-    """Builds an `action` response, returning `missing_params` if required fields remain unfilled."""
-    missing_params = [
-      p_name for p_name in required_param_names if p_name not in verified_params
-    ]
+    """`action` response with only declared params; lists `missing_params` if required ones are unfilled.
 
-    safe_params = (
-      {k: v for k, v in verified_params.items() if k in declared_params}
-      if declared_params
-      else verified_params
-    )
+    `amount_kobo` is the grounded amount, passed separately so prompts never depend
+    on which name the manifest gave the amount param.
+    """
+    params = {k: v for k, v in params.items() if k in roles.declared}
+    recipient = params.get(roles.recipient) if roles.recipient else None
+    missing_params = [p for p in roles.required if p not in params]
 
     if missing_params:
-      has_missing_recip = bool(
-        recipient_param_name and recipient_param_name in missing_params
-      )
-      has_missing_amt = any(p in missing_params for p in amount_param_names)
-
-      if has_missing_recip and has_missing_amt:
-        prompt = build_clarification_prompt("missing_amount_and_recipient", lang=lang)
+      missing_recip = roles.recipient in missing_params
+      missing_amt = any(p in missing_params for p in roles.amount)
+      if missing_recip and missing_amt:
         c_reason = "missing_amount_and_recipient"
-      elif has_missing_recip:
-        prompt = build_clarification_prompt("missing_recipient", lang=lang)
+        prompt = build_clarification_prompt(c_reason, lang=lang)
+      elif missing_recip:
         c_reason = "missing_recipient"
-      elif has_missing_amt:
+        prompt = build_clarification_prompt(c_reason, lang=lang)
+      elif missing_amt:
         c_reason = "missing_amount"
-        recip_val = (
-          verified_params.get(recipient_param_name)
-          if recipient_param_name
-          else (verified_params.get("recipient") or verified_params.get("beneficiary"))
+        prompt = build_clarification_prompt(
+          "missing_amount" if recipient else "missing_payment_amount",
+          recipient=recipient,
+          lang=lang,
         )
-        if recip_val:
-          prompt = build_clarification_prompt(
-            "missing_amount", recipient=recip_val, lang=lang
-          )
-        else:
-          prompts = {
-            "en": "How much would you like to pay?",
-            "pcm": "How much you wan pay?",
-            "yo": "Iye owo melo ni ẹ fẹ san?",
-            "ig": "Ego ole ka ị chọrọ ịkwụ?",
-            "ha": "Nawa kake son biya?",
-            "fr": "Combien souhaitez-vous payer ?",
-            "de": "Wie viel möchten Sie bezahlen?",
-            "es": "¿Cuánto le gustaría pagar?",
-          }
-          prompt = prompts.get(lang, prompts["en"])
       else:
         prompt = f"Please specify {', '.join(missing_params)}."
         c_reason = f"missing_{'_and_'.join(missing_params)}"
 
       return self._build_response(
         outcome="action",
-        action_id=canonical_action_id,
-        params=safe_params,
+        action_id=action_id,
+        params=params,
         missing_params=missing_params,
         confidence=confidence,
         message=prompt,
@@ -323,39 +315,13 @@ class InterpreterService:
         language=lang,
       )
 
-    amount_kobo = (
-      verified_params.get("amount_minor") or verified_params.get("amount_kobo") or 0
+    spoken_text = build_action_confirmation_prompt(
+      action_id, amount_kobo or 0, recipient, lang=lang
     )
-    if not amount_kobo and amount_param_names:
-      for p_name in amount_param_names:
-        if p_name in verified_params:
-          val = verified_params[p_name]
-          if isinstance(val, int):
-            amount_kobo = val
-            break
-          elif isinstance(val, float):
-            amount_kobo = int(val * 100)
-            break
-
-    recip_val = (
-      verified_params.get(recipient_param_name)
-      if recipient_param_name
-      else (verified_params.get("recipient") or verified_params.get("beneficiary"))
-    )
-    if recip_val and amount_kobo:
-      spoken_text = build_transfer_confirmation_prompt(
-        int(amount_kobo), str(recip_val), lang=lang
-      )
-    elif amount_kobo:
-      naira = int(amount_kobo) / 100
-      spoken_text = f"Pay {naira:,.0f} Naira for {canonical_action_id.replace('_', ' ')}. Say 'confirm' to proceed, or 'cancel' to abort."
-    else:
-      spoken_text = f"Please confirm {canonical_action_id.replace('_', ' ')}."
-
     return self._build_response(
       outcome="action",
-      action_id=canonical_action_id,
-      params=safe_params,
+      action_id=action_id,
+      params=params,
       missing_params=[],
       confidence=confidence,
       message=None,
@@ -426,33 +392,31 @@ class InterpreterService:
         or actions_by_tool_name.get(pending_id)
       )
       if pending_action:
-        raw_filled = dialog_state.get("filled_params")
-        filled = raw_filled if isinstance(raw_filled, dict) else {}
-        # Check if this utterance supplies an amount
-        parsed_kobo = parse_amount_to_kobo(utterance)
+        roles = ParamRoles(pending_action)
+        canonical_pending_id = (
+          pending_action.get("id") or pending_action.get("name") or pending_id
+        )
+        # Only short-circuit when the pending action takes an amount and this
+        # utterance supplies one; otherwise let the model handle the turn.
+        parsed_kobo = parse_amount_to_kobo(utterance) if roles.amount else None
         if parsed_kobo is not None and parsed_kobo > 0:
-          (
-            declared_params,
-            required_param_names,
-            amount_param_names,
-            recipient_param_name,
-          ) = _extract_manifest_param_meta(pending_action)
-          merged_params = dict(filled)
-          _populate_amount_params(
-            merged_params, parsed_kobo, amount_param_names, declared_params
-          )
-          canonical_pending_id = (
-            pending_action.get("id") or pending_action.get("name") or pending_id
-          )
+          raw_filled = dialog_state.get("filled_params")
+          filled = raw_filled if isinstance(raw_filled, dict) else {}
+          # Keep only declared, non-amount params from earlier turns; the amount
+          # always comes from this utterance.
+          merged_params = {
+            k: v
+            for k, v in filled.items()
+            if k in roles.declared and k not in roles.amount
+          }
+          merged_params.update(roles.amount_values(parsed_kobo))
           return self._build_action_outcome(
-            canonical_action_id=canonical_pending_id,
-            verified_params=merged_params,
-            required_param_names=required_param_names,
-            amount_param_names=amount_param_names,
-            recipient_param_name=recipient_param_name,
+            action_id=canonical_pending_id,
+            roles=roles,
+            params=merged_params,
+            amount_kobo=parsed_kobo,
             confidence=0.95,
             lang=lang,
-            declared_params=declared_params,
           )
 
     # Sanitize dialog context: Never pass balances, beneficiary lists, passwords, or system messages
@@ -562,18 +526,13 @@ class InterpreterService:
       )
 
     # 6. Manifest-driven parameter extraction and grounding for all actions
-    # (Fixes H2, bill payments, and partial requests)
-    (
-      declared_params,
-      required_param_names,
-      amount_param_names,
-      recipient_param_name,
-    ) = _extract_manifest_param_meta(action_match)
-
+    # (Fixes H2, bill payments, and partial requests). Only declared params are returned.
+    roles = ParamRoles(action_match)
     verified_params: dict[str, Any] = {}
+    amount_kobo: int | None = None
 
     # 6a. Ground and parse amount (H2: Never trust hallucinated amounts)
-    if amount_param_names:
+    if roles.amount:
       # Deterministic parse strictly from user utterance
       parsed_from_utt = parse_amount_to_kobo(utterance)
       raw_model_val = tool_args.get("amount_raw")
@@ -585,19 +544,14 @@ class InterpreterService:
         amount_kobo = parsed_from_utt
 
       if amount_kobo is not None and amount_kobo > 0:
-        _populate_amount_params(
-          verified_params,
-          amount_kobo,
-          amount_param_names,
-          declared_params,
-          raw_model_val=raw_model_val,
-          utterance=utterance,
+        verified_params.update(
+          roles.amount_values(amount_kobo, raw_model_val, utterance)
         )
 
     # 6b. Ground recipient in utterance (H2: Never trust invented recipients)
-    if recipient_param_name:
+    if roles.recipient:
       cand_recip = (
-        tool_args.get(recipient_param_name)
+        tool_args.get(roles.recipient)
         or tool_args.get("recipient")
         or tool_args.get("beneficiary")
       )
@@ -619,22 +573,12 @@ class InterpreterService:
           ]
           and cand_str.lower() in utterance.lower()
         ):
-          verified_params[recipient_param_name] = cand_str
-          if "recipient" in declared_params:
-            verified_params["recipient"] = cand_str
+          verified_params[roles.recipient] = cand_str
 
     # 6c. Ground any other declared params from tool_args
-    for p_name in declared_params:
-      if p_name in verified_params:
-        continue
+    for p_name in roles.declared:
       # Never copy ungrounded amount or recipient params from tool_args (H2 fix)
-      p_lower = p_name.lower()
-      if (
-        "amount" in p_lower
-        or p_lower in ("kobo", "sum")
-        or "recipient" in p_lower
-        or "beneficiary" in p_lower
-      ):
+      if p_name in verified_params or roles.is_money_or_recipient(p_name):
         continue
       val = tool_args.get(p_name)
       if val is not None and (
@@ -643,14 +587,13 @@ class InterpreterService:
       ):
         verified_params[p_name] = val
 
-    # 6d. Compute missing required parameters and return action/clarification outcome
+    # 6d. Missing required params keep outcome "action" with missing_params
+    # (Contract v1.1 / SDK DialogEngine standard)
     return self._build_action_outcome(
-      canonical_action_id=canonical_action_id,
-      verified_params=verified_params,
-      required_param_names=required_param_names,
-      amount_param_names=amount_param_names,
-      recipient_param_name=recipient_param_name,
+      action_id=canonical_action_id,
+      roles=roles,
+      params=verified_params,
+      amount_kobo=amount_kobo,
       confidence=llm_result.confidence,
       lang=lang,
-      declared_params=declared_params,
     )
